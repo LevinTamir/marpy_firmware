@@ -5,21 +5,40 @@
 //
 //   PC (ROS 2 node marpy_dongle)  <--USB serial-->  dongle  <--ESP-NOW-->  robot
 //
-// It deliberately knows nothing about wheels or IMUs. Every valid MARPY radio
-// packet it hears is forwarded to the PC together with the sender's MAC
-// address, and every frame from the PC is sent to the address the PC names.
-// The protocol lives in lib/marpy_link/marpy_link.h.
+// It deliberately knows nothing about wheels or IMUs. Every MARPY radio packet
+// from one of its own (paired) devices is forwarded to the PC together with
+// the sender's MAC address, and every frame from the PC is sent to the
+// address the PC names. The protocol lives in lib/marpy_link/marpy_link.h.
+//
+// The dongle also:
+//   - remembers which robot and camera belong to it (pairing, stored in flash),
+//   - broadcasts a beacon five times a second so its devices can find it,
+//   - hosts a small hidden WiFi network for the camera's video (the video
+//     forwarding itself is not implemented yet).
 //
 // Build + flash:   pio run -e dongle_xiao_s3 -t upload  (Seeed XIAO ESP32-S3)
 //                  pio run -e dongle_c3 -t upload       (ESP32-C3 SuperMini)
 //                  pio run -e dongle_esp32 -t upload   (spare ESP32 dev board)
 #include <Arduino.h>
+#include <Preferences.h>
 
 #include "marpy_link.h"
 #include "marpy_radio.h"
 
+#include <esp_system.h>
+#if __has_include(<esp_mac.h>)
+#include <esp_mac.h>   // where esp_read_mac lives in newer ESP-IDF versions
+#endif
+
 #define FW_VERSION_MAJOR 1
-#define FW_VERSION_MINOR 0
+#define FW_VERSION_MINOR 1
+
+// WiFi channel. By default each dongle picks 1, 6 or 11 from its own MAC
+// address, so two kits in one room usually land on different channels and
+// the choice never changes. Force one with -DMARPY_DONGLE_CHANNEL=11.
+#ifndef MARPY_DONGLE_CHANNEL
+#define MARPY_DONGLE_CHANNEL 0
+#endif
 
 // Status LED, set per board in platformio.ini. -1 disables it.
 #ifndef MARPY_LED_PIN
@@ -28,6 +47,82 @@
 #ifndef MARPY_LED_ACTIVE_LOW
 #define MARPY_LED_ACTIVE_LOW 0
 #endif
+
+// =================== Identity + paired devices ===================
+struct PairedDevice {
+  uint8_t addr[6];
+  uint8_t kind;      // MARPY_DEVICE_*
+};
+
+static Preferences  prefs;                       // small key/value store in flash
+static uint8_t      own_addr[6];
+static uint8_t      wifi_channel = 1;
+static char         wifi_ssid[MARPY_SSID_MAX + 1];
+static char         wifi_password[17];
+static PairedDevice paired[MARPY_MAX_PAIRED];
+static uint8_t      paired_count = 0;
+static uint32_t     pairing_until_ms = 0;        // 0 = not in pairing mode
+static uint8_t      tx_seq = 0;
+
+static bool pairing_active() {
+  if (pairing_until_ms && (int32_t)(millis() - pairing_until_ms) >= 0) pairing_until_ms = 0;
+  return pairing_until_ms != 0;
+}
+
+static int find_paired(const uint8_t addr[6]) {
+  for (int i = 0; i < paired_count; i++) {
+    if (memcmp(paired[i].addr, addr, 6) == 0) return i;
+  }
+  return -1;
+}
+
+static void save_paired() {
+  prefs.putBytes("paired", paired, paired_count * sizeof(PairedDevice));
+  prefs.putUChar("count", paired_count);
+}
+
+static void remember_device(const uint8_t addr[6], uint8_t kind) {
+  int i = find_paired(addr);
+  if (i < 0) {
+    if (paired_count == MARPY_MAX_PAIRED) {       // full: forget the oldest
+      memmove(&paired[0], &paired[1], (MARPY_MAX_PAIRED - 1) * sizeof(PairedDevice));
+      paired_count--;
+    }
+    i = paired_count++;
+  }
+  memcpy(paired[i].addr, addr, 6);
+  paired[i].kind = kind;
+  save_paired();
+}
+
+// Load (or on the very first boot, create) this dongle's settings.
+static void load_identity() {
+  prefs.begin("marpy", /*readOnly=*/false);
+  esp_read_mac(own_addr, ESP_MAC_WIFI_STA);
+
+  wifi_channel = MARPY_DONGLE_CHANNEL;
+  if (wifi_channel < 1 || wifi_channel > 13) {
+    static const uint8_t choices[3] = {1, 6, 11};  // the non-overlapping channels
+    wifi_channel = choices[own_addr[5] % 3];
+  }
+
+  snprintf(wifi_ssid, sizeof(wifi_ssid), "marpy-%02X%02X%02X",
+           own_addr[3], own_addr[4], own_addr[5]);
+
+  // A random password, made once and kept. Only paired devices ever learn it.
+  if (prefs.getString("password", wifi_password, sizeof(wifi_password)) != 16) {
+    static const char alphabet[] = "abcdefghijkmnpqrstuvwxyz23456789";
+    for (int i = 0; i < 16; i++) wifi_password[i] = alphabet[esp_random() % 32];
+    wifi_password[16] = 0;
+    prefs.putString("password", wifi_password);
+  }
+
+  paired_count = prefs.getUChar("count", 0);
+  if (paired_count > MARPY_MAX_PAIRED ||
+      prefs.getBytes("paired", paired, sizeof(paired)) != paired_count * sizeof(PairedDevice)) {
+    paired_count = 0;
+  }
+}
 
 // =================== Radio -> USB ===================
 // Packets arrive on the WiFi task. Writing to Serial from there could block
@@ -68,10 +163,43 @@ static void led_flash() {
   led_off_at_ms = millis() + 20;
 }
 
+static bool ensure_peer(const uint8_t addr[6]);
+
+// A device nearby asked to be paired. Say yes only if the user put us in
+// pairing mode and the device is close (strong signal), so we never grab a
+// neighbour's robot. Signal strength 0 means "unknown": then we rely on
+// pairing mode alone.
+static void handle_pair_request(const RxItem &item) {
+  if (!pairing_active()) return;
+  if (item.len != MARPY_RADIO_HEADER_LEN + sizeof(marpy_pair_request_t)) return;
+  if (item.rssi != 0 && item.rssi < MARPY_PAIR_MIN_RSSI) return;
+
+  const uint8_t kind = item.data[MARPY_RADIO_HEADER_LEN];   // device_kind
+  remember_device(item.src, kind);
+
+  uint8_t bssid[6];
+  WiFi.softAPmacAddress(bssid);
+  uint8_t payload[MARPY_PAIR_ACCEPT_MAX_LEN];
+  size_t payload_len = marpy_pair_accept_pack(payload, wifi_channel, bssid, wifi_ssid, wifi_password);
+  uint8_t packet[MARPY_RADIO_MAX_LEN];
+  size_t n = marpy_radio_pack(packet, MARPY_MSG_PAIR_ACCEPT, tx_seq++, payload, payload_len);
+  if (n && ensure_peer(item.src)) marpy_radio_send(item.src, packet, n);
+
+  // Tell the PC who joined.
+  uint8_t frame[MARPY_SERIAL_MAX_ENCODED];
+  n = marpy_serial_pack(frame, MARPY_MSG_PAIR_EVENT, 0, item.src, item.rssi, &kind, 1);
+  if (n) Serial.write(frame, n);
+}
+
 static void forward_radio_to_usb() {
   RxItem item;
   uint8_t frame[MARPY_SERIAL_MAX_ENCODED];
   while (xQueueReceive(rx_queue, &item, 0) == pdTRUE) {
+    if (item.data[2] == MARPY_MSG_PAIR_REQUEST) {
+      handle_pair_request(item);
+      continue;
+    }
+    if (find_paired(item.src) < 0) continue;      // not one of ours
     size_t n = marpy_serial_pack(frame, item.data[2], item.data[3], item.src, item.rssi,
                                  item.data + MARPY_RADIO_HEADER_LEN,
                                  item.len - MARPY_RADIO_HEADER_LEN);
@@ -86,12 +214,11 @@ static void send_dongle_info(uint8_t seq) {
   info.link_version = MARPY_LINK_VERSION;
   info.fw_major     = FW_VERSION_MAJOR;
   info.fw_minor     = FW_VERSION_MINOR;
-  info.channel      = MARPY_LINK_CHANNEL;
+  info.channel      = wifi_channel;
+  info.paired_count = paired_count;
 
-  uint8_t mac[6];
-  marpy_radio_own_addr(mac);
   uint8_t frame[MARPY_SERIAL_MAX_ENCODED];
-  size_t n = marpy_serial_pack(frame, MARPY_MSG_DONGLE_INFO, seq, mac, 0, &info, sizeof(info));
+  size_t n = marpy_serial_pack(frame, MARPY_MSG_DONGLE_INFO, seq, own_addr, 0, &info, sizeof(info));
   if (n) Serial.write(frame, n);
 }
 
@@ -120,7 +247,15 @@ static void handle_usb_frame(const uint8_t *enc, size_t enc_len) {
   const uint8_t *payload = raw + MARPY_SERIAL_HEADER_LEN;
 
   if (type >= MARPY_MSG_LOCAL_FIRST) {            // meant for the dongle itself
-    if (type == MARPY_MSG_HELLO) send_dongle_info(seq);
+    if (type == MARPY_MSG_HELLO) {
+      send_dongle_info(seq);
+    } else if (type == MARPY_MSG_PAIR_START && payload_len == 1) {
+      pairing_until_ms = payload[0] ? (millis() + payload[0] * 1000UL) | 1 : 0;
+    } else if (type == MARPY_MSG_FORGET) {
+      paired_count = 0;
+      save_paired();
+      send_dongle_info(seq);
+    }
     return;
   }
 
@@ -162,9 +297,10 @@ void setup() {
 #endif
   led_set(false);
 
+  load_identity();
   rx_queue = xQueueCreate(32, sizeof(RxItem));
 
-  if (!rx_queue || !marpy_radio_begin(on_radio_rx)) {
+  if (!rx_queue || !marpy_radio_begin_ap(on_radio_rx, wifi_channel, wifi_ssid, wifi_password)) {
     // Fast blink forever = radio failed to start.
     while (true) {
       led_set(true);  delay(100);
@@ -173,9 +309,25 @@ void setup() {
   }
 }
 
+// "Here I am, on this channel": lets our devices find us after power-up.
+static void send_beacon() {
+  marpy_beacon_t beacon;
+  beacon.flags   = pairing_active() ? MARPY_BEACON_FLAG_PAIRING : 0;
+  beacon.channel = wifi_channel;
+  uint8_t packet[MARPY_RADIO_MAX_LEN];
+  size_t n = marpy_radio_pack(packet, MARPY_MSG_BEACON, tx_seq++, &beacon, sizeof(beacon));
+  if (n) marpy_radio_send(MARPY_BROADCAST_ADDR, packet, n);
+}
+
 void loop() {
   forward_usb_to_radio();
   forward_radio_to_usb();
+
+  static uint32_t last_beacon_ms = 0;
+  if (millis() - last_beacon_ms >= MARPY_BEACON_INTERVAL_MS) {
+    last_beacon_ms = millis();
+    send_beacon();
+  }
 
   if (led_off_at_ms && (int32_t)(millis() - led_off_at_ms) >= 0) {
     led_set(false);

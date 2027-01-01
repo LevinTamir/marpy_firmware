@@ -13,8 +13,8 @@
 // The dongle also:
 //   - remembers which robot and camera belong to it (pairing, stored in flash),
 //   - broadcasts a beacon five times a second so its devices can find it,
-//   - hosts a small hidden WiFi network for the camera's video (the video
-//     forwarding itself is not implemented yet).
+//   - hosts a small hidden WiFi network that the camera joins to send its
+//     video, and passes the JPEG frames on to the PC over USB.
 //
 // Build + flash:   pio run -e dongle_xiao_s3 -t upload  (Seeed XIAO ESP32-S3)
 //                  pio run -e dongle_c3 -t upload       (ESP32-C3 SuperMini)
@@ -284,6 +284,80 @@ static void forward_usb_to_radio() {
   }
 }
 
+// =================== Camera video: WiFi -> USB ===================
+// The camera connects to us over TCP and sends frame after frame, each as a
+// 4-byte length followed by that many JPEG bytes. We cut every frame into
+// VIDEO_START / VIDEO_DATA... / VIDEO_END serial frames.
+//
+// Flow control comes for free: when the USB link is busy we simply stop
+// reading from the TCP socket. TCP then holds the camera back, and the camera
+// skips ahead to its newest picture, so the video stays live instead of
+// lagging further and further behind.
+static WiFiServer video_server(MARPY_VIDEO_TCP_PORT);
+static WiFiClient video_client;
+static uint32_t   video_remaining = 0;     // bytes of the current frame still to read
+static uint16_t   video_frame_id  = 0;
+static uint8_t    video_header[4];
+static uint8_t    video_header_len = 0;
+
+static void video_send(uint8_t type, const void *payload, size_t len) {
+  uint8_t frame[MARPY_SERIAL_MAX_ENCODED];
+  size_t n = marpy_serial_pack(frame, type, tx_seq++, own_addr, 0, payload, len);
+  if (n) Serial.write(frame, n);
+}
+
+static void forward_video() {
+  // A new connection replaces the old one: after a camera reboot the old
+  // socket can look alive for a while, and the newest one is the real camera.
+  if (video_server.hasClient() || !video_client || !video_client.connected()) {
+    WiFiClient incoming = video_server.available();
+    if (incoming) {
+      if (video_client) video_client.stop();
+      video_client     = incoming;
+      video_client.setNoDelay(true);
+      video_remaining  = 0;
+      video_header_len = 0;
+    }
+    if (!video_client || !video_client.connected()) return;
+  }
+
+  // Send a few chunks per loop pass, and only while USB has room for them.
+  for (int i = 0; i < 8; i++) {
+    if (Serial.availableForWrite() < (int)MARPY_SERIAL_MAX_ENCODED) return;
+
+    if (video_remaining == 0) {                // between frames: read the length
+      while (video_header_len < 4 && video_client.available() > 0) {
+        video_header[video_header_len++] = (uint8_t)video_client.read();
+      }
+      if (video_header_len < 4) return;
+      video_header_len = 0;
+      uint32_t length;
+      memcpy(&length, video_header, 4);
+      if (length == 0 || length > MARPY_VIDEO_MAX_FRAME) {
+        video_client.stop();                   // not a sane stream: start over
+        return;
+      }
+      marpy_video_start_t start;
+      start.frame_id = ++video_frame_id;
+      start.length   = length;
+      video_send(MARPY_MSG_VIDEO_START, &start, sizeof(start));
+      video_remaining = length;
+      continue;
+    }
+
+    int available = video_client.available();
+    if (available <= 0) return;
+    uint8_t chunk[2 + MARPY_VIDEO_CHUNK];
+    size_t want = min((uint32_t)MARPY_VIDEO_CHUNK, min(video_remaining, (uint32_t)available));
+    int got = video_client.read(chunk + 2, want);
+    if (got <= 0) return;
+    memcpy(chunk, &video_frame_id, 2);
+    video_send(MARPY_MSG_VIDEO_DATA, chunk, 2 + (size_t)got);
+    video_remaining -= (uint32_t)got;
+    if (video_remaining == 0) video_send(MARPY_MSG_VIDEO_END, &video_frame_id, 2);
+  }
+}
+
 // =================== Arduino entry points ===================
 void setup() {
   Serial.begin(MARPY_SERIAL_BAUD);
@@ -307,6 +381,7 @@ void setup() {
       led_set(false); delay(100);
     }
   }
+  video_server.begin();
 }
 
 // "Here I am, on this channel": lets our devices find us after power-up.
@@ -322,6 +397,7 @@ static void send_beacon() {
 void loop() {
   forward_usb_to_radio();
   forward_radio_to_usb();
+  forward_video();
 
   static uint32_t last_beacon_ms = 0;
   if (millis() - last_beacon_ms >= MARPY_BEACON_INTERVAL_MS) {
@@ -335,5 +411,6 @@ void loop() {
   }
 
   // Sleep a tick only when idle so a burst of packets is drained quickly.
-  if (Serial.available() == 0 && uxQueueMessagesWaiting(rx_queue) == 0) delay(1);
+  const bool video_waiting = video_client && video_client.available() > 0;
+  if (Serial.available() == 0 && uxQueueMessagesWaiting(rx_queue) == 0 && !video_waiting) delay(1);
 }

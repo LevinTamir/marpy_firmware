@@ -70,13 +70,13 @@ enum {
   MARPY_MSG_IMU         = 0x11,  // marpy_imu_t
   MARPY_MSG_STATUS      = 0x12,  // marpy_status_t, sent once per second
 
-  // Camera video, dongle -> PC over USB only (planned, not implemented yet).
+  // Camera video, dongle -> PC over USB only.
   // The camera sends JPEG frames to the dongle over the dongle's private
   // WiFi network (TCP port MARPY_VIDEO_TCP_PORT, each frame as a 4-byte
   // little-endian length followed by the JPEG bytes). The dongle cuts each
   // frame into serial frames:
   MARPY_MSG_VIDEO_START = 0x30,  // marpy_video_start_t
-  MARPY_MSG_VIDEO_DATA  = 0x31,  // uint16 frame_id, then up to 244 JPEG bytes
+  MARPY_MSG_VIDEO_DATA  = 0x31,  // uint16 frame_id, then up to MARPY_VIDEO_CHUNK JPEG bytes
   MARPY_MSG_VIDEO_END   = 0x32,  // uint16 frame_id
 
   // One-time pairing and finding the dongle's channel. See "Pairing" below.
@@ -121,6 +121,8 @@ enum {
 #define MARPY_BEACON_INTERVAL_MS 200
 #define MARPY_MAX_PAIRED     8        // devices one dongle remembers
 #define MARPY_VIDEO_TCP_PORT 5005     // on the dongle, at 192.168.4.1
+#define MARPY_VIDEO_CHUNK    (MARPY_MAX_PAYLOAD - 2)   // JPEG bytes per VIDEO_DATA
+#define MARPY_VIDEO_MAX_FRAME 100000  // bytes; larger "frames" mean a confused stream
 #define MARPY_SSID_MAX       32
 #define MARPY_PASSWORD_MAX   63
 

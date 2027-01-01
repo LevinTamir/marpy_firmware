@@ -30,7 +30,11 @@ static const uint8_t  SPIN_KICKSTART_DUTY = 200;
 static const uint32_t SPIN_KICKSTART_MS   = 200;
 
 // =================== Kinematics =======================
-static const float BASE_WIDTH_M   = 0.12f;
+// Robot geometry. The same two numbers live in the MARPY workspace repo:
+//   - marpy_description/urdf/marpy.xacro (wheel_separation, wheel_radius)
+//   - marpy_localization/marpy_localization/diff_drive.py (odometry)
+// Keep all three in sync if you change the wheels or the chassis.
+static const float BASE_WIDTH_M   = 0.116f;   // distance between wheel centres
 static const float WHEEL_RADIUS_M = 0.033f;
 static const float MAX_RPM        = 70.0f;
 static const float MAX_WHEEL_MS   = (2.0f * M_PI * WHEEL_RADIUS_M) * (MAX_RPM / 60.0f);

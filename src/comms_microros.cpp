@@ -1,4 +1,7 @@
-#include "microros.h"
+// micro-ROS over WiFi implementation of comms.h: WiFi, transport, node,
+// pubs/subs, executor, callbacks. Hides all the rcl/rclc boilerplate from
+// main.cpp. Needs a WiFi router and the micro-ROS agent running on the PC.
+#include "comms.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -137,7 +140,7 @@ static void init_pid_gains_msg() {
 }
 
 // =================== Public API =======================
-bool microros_setup() {
+bool comms_setup() {
   if (!connect_wifi()) {
     Serial.println("[WiFi] connect failed");
     return false;
@@ -150,8 +153,14 @@ bool microros_setup() {
   Serial.println("[micro-ROS] agent found");
 
   allocator = rcl_get_default_allocator();
-  rclc_support_init(&support, 0, NULL, &allocator);
-  rclc_node_init_default(&node, "esp32_diffdrive_node", "", &support);
+  if (rclc_support_init(&support, 0, NULL, &allocator) != RCL_RET_OK) {
+    Serial.println("[micro-ROS] support init failed");
+    return false;
+  }
+  if (rclc_node_init_default(&node, "marpy", "", &support) != RCL_RET_OK) {
+    Serial.println("[micro-ROS] node init failed");
+    return false;
+  }
 
   if (rmw_uros_sync_session(1000) == RMW_RET_OK) {
     Serial.println("[micro-ROS] time synced with agent");
@@ -159,47 +168,65 @@ bool microros_setup() {
     Serial.println("[micro-ROS] time sync FAILED (will publish best-effort)");
   }
 
+  // Each init returns RCL_RET_OK (0) on success; OR-ing the results together
+  // lets us check them all at once.
+  rcl_ret_t rc = RCL_RET_OK;
+
   geometry_msgs__msg__Twist__init(&cmd_msg);
-  rclc_subscription_init_default(
+  rc |= rclc_subscription_init_default(
     &cmd_sub, &node,
     ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
     "/cmd_vel");
 
   init_pid_gains_msg();
-  rclc_subscription_init_default(
+  rc |= rclc_subscription_init_default(
     &pid_gains_sub, &node,
     ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32MultiArray),
     "/pid_gains");
 
   init_joint_state_msg();
-  rclc_publisher_init_default(
+  rc |= rclc_publisher_init_default(
     &joint_state_pub, &node,
     ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, JointState),
     "/joint_states");
 
   init_imu_msg();
-  rclc_publisher_init_default(
+  rc |= rclc_publisher_init_default(
     &imu_pub, &node,
     ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Imu),
     "/imu");
 
-  rclc_executor_init(&executor, &support.context, 2, &allocator);
-  rclc_executor_add_subscription(&executor, &cmd_sub,       &cmd_msg,       &cmd_vel_cb,   ON_NEW_DATA);
-  rclc_executor_add_subscription(&executor, &pid_gains_sub, &pid_gains_msg, &pid_gains_cb, ON_NEW_DATA);
+  rc |= rclc_executor_init(&executor, &support.context, 2, &allocator);
+  rc |= rclc_executor_add_subscription(&executor, &cmd_sub,       &cmd_msg,       &cmd_vel_cb,   ON_NEW_DATA);
+  rc |= rclc_executor_add_subscription(&executor, &pid_gains_sub, &pid_gains_msg, &pid_gains_cb, ON_NEW_DATA);
 
+  if (rc != RCL_RET_OK) {
+    Serial.println("[micro-ROS] creating publishers/subscribers failed");
+    return false;
+  }
   return true;
 }
 
-void microros_spin_some() {
+void comms_spin_some() {
   rclc_executor_spin_some(&executor, RCL_MS_TO_NS(5));
 
-  if (WiFi.status() != WL_CONNECTED) {
-    WiFi.disconnect(true);
+  // If WiFi drops, ask for a reconnect at most every 5 s. Calling
+  // WiFi.begin() on every loop pass would restart the attempt each time and
+  // never let it finish.
+  static uint32_t last_reconnect_ms = 0;
+  if (WiFi.status() != WL_CONNECTED && millis() - last_reconnect_ms > 5000) {
+    last_reconnect_ms = millis();
+    Serial.println("[WiFi] connection lost, reconnecting...");
+    WiFi.disconnect();
     WiFi.begin(WIFI_SSID, WIFI_PSK);
   }
 }
 
-void microros_publish_joint_state(double left_pos_rad,  double right_pos_rad,
+// Unused on this transport: /imu simply stops being published if the IMU is
+// missing.
+void comms_set_imu_ok(bool ok) { (void)ok; }
+
+void comms_publish_joint_state(double left_pos_rad,  double right_pos_rad,
                                   double left_vel_radps, double right_vel_radps) {
   joint_state_msg.position.data[0] = left_pos_rad;
   joint_state_msg.position.data[1] = right_pos_rad;
@@ -209,7 +236,7 @@ void microros_publish_joint_state(double left_pos_rad,  double right_pos_rad,
   rcl_publish(&joint_state_pub, &joint_state_msg, NULL);
 }
 
-void microros_publish_imu(float ax, float ay, float az,
+void comms_publish_imu(float ax, float ay, float az,
                           float gx, float gy, float gz) {
   imu_msg.linear_acceleration.x = ax;
   imu_msg.linear_acceleration.y = ay;

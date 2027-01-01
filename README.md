@@ -1,57 +1,147 @@
-# MARPY Base Firmware
+# MARPY Drive Firmware
 
-ESP32 (esp32dev) drive-controller firmware for the [MARPY](https://github.com/LevinTamir/MARPY) project. Subscribes to `/cmd_vel` and publishes `/joint_states` and `/imu` over Wi-Fi via micro-ROS.
+This is the program that runs on the ESP32 of the [MARPY](https://github.com/LevinTamir/MARPY) robot. MARPY is a cheap, open-source robot for learning ROS 2, and this firmware is its drive controller: it receives speed commands from your PC over WiFi, drives the two motors, and sends the wheel and IMU measurements back.
 
-The vision firmware (ESP32-CAM, MJPEG over HTTP) lives in a separate repo: [LevinTamir/marpy_cam_firmware](https://github.com/LevinTamir/marpy_cam_firmware).
+> [!NOTE]
+> **Building a MARPY for the first time?** Follow the step-by-step [Firmware Setup guide](https://github.com/LevinTamir/MARPY/blob/main/docs/firmware-setup.md) in the main repository. It explains every step below in more detail. This README is the short version and the reference.
+
+The firmware for the optional camera lives in a separate repository: [marpy_cam_firmware](https://github.com/LevinTamir/marpy_cam_firmware).
+
+## What it does
+
+- Connects to your WiFi and to the [micro-ROS agent](https://github.com/LevinTamir/MARPY/blob/main/docs/concepts.md#micro-ros-and-the-agent) running on your PC
+- Listens for speed commands on `/cmd_vel` and turns them into motor signals
+- Counts the encoder pulses of both wheels and publishes the wheel angles on `/joint_states`
+- Reads the MPU6050 IMU and publishes it on `/imu`
+- Stops the motors if no command arrives for half a second
+
+## Quick start
+
+You need [PlatformIO](https://platformio.org/), either as the VS Code extension or as the `pio` command.
+
+> [!CAUTION]
+> Turn the robot's battery switch **off** before you plug in the USB cable. With both connected, battery power can flow back into your PC's USB port.
+
+1. Download the firmware:
+
+   ```bash
+   git clone https://github.com/LevinTamir/marpy_firmware.git
+   cd marpy_firmware
+   ```
+
+2. Create your settings file and fill in your WiFi name, WiFi password and your PC's IP address:
+
+   ```bash
+   cp include/wifi_config.h.example include/wifi_config.h
+   ```
+
+   The IP address is written with commas: `192.168.1.42` becomes `AGENT_IP(192, 168, 1, 42)`. Git ignores this file, so your password stays on your PC.
+
+3. Connect the ESP32 with USB, then build and upload:
+
+   ```bash
+   pio run -t upload
+   ```
+
+   In VS Code, open this folder and click the **Upload** arrow in the status bar. The first build takes several minutes, because it builds the micro-ROS library.
+
+4. Watch the status messages:
+
+   ```bash
+   pio device monitor
+   ```
+
+## What you should see on the serial monitor
+
+```
+[WiFi] IP: 192.168.1.57
+[micro-ROS] waiting for agent...
+[micro-ROS] agent found
+[micro-ROS] time synced with agent
+[IMU] MPU6050 ready
+[Setup] Ready: sub /cmd_vel /pid_gains, pub /joint_states /imu
+```
+
+The firmware waits at `waiting for agent...` until the micro-ROS agent is running on the PC at the address you entered. Start the agent with:
+
+```bash
+docker run -it --rm --net=host microros/micro-ros-agent:jazzy udp4 --port 8888 -v6
+```
+
+The firmware connects to the agent once, when it starts. If you restart the agent later, press the **EN** button on the ESP32.
 
 ## Topics
 
-| Topic | Type | Direction |
-|-------|------|-----------|
-| `/cmd_vel`      | `geometry_msgs/Twist`            | PC -> ESP32 |
-| `/pid_gains`    | `std_msgs/Float32MultiArray`     | PC -> ESP32 (live PID tune: `[Kp, Ki, Kd]`) |
-| `/joint_states` | `sensor_msgs/JointState`         | ESP32 -> PC |
-| `/imu`          | `sensor_msgs/Imu`                | ESP32 -> PC |
+The firmware appears in ROS 2 as a node named `esp32_diffdrive_node`.
 
-Node name is `marpy`.
+| Topic | Type | Direction | Rate | Content |
+|-------|------|-----------|------|---------|
+| `/cmd_vel` | `geometry_msgs/Twist` | PC to ESP32 | When sent | Speed command. Uses `linear.x` (m/s) and `angular.z` (rad/s). |
+| `/pid_gains` | `std_msgs/Float32MultiArray` | PC to ESP32 | When sent | Live tuning of the wheel speed controller: `[Kp, Ki, Kd]` |
+| `/joint_states` | `sensor_msgs/JointState` | ESP32 to PC | 20 Hz | Angle (rad) and speed (rad/s) of `left_wheel_joint` and `right_wheel_joint` |
+| `/imu` | `sensor_msgs/Imu` | ESP32 to PC | 50 Hz | Raw acceleration (m/s²) and rotation speed (rad/s), in the frame `imu_link`. No orientation. |
+
+## How a speed command becomes motor power
+
+This happens in `src/motors.cpp`, and it is a good file to read if you want to understand the robot.
+
+1. **Scale.** The command is multiplied by a gain (`LIN_GAIN` 0.4 for forward speed, `WZ_GAIN` 2.0 for turning) to suit the small motors. Very small commands are treated as zero.
+2. **Split into two wheels.** The differential-drive formula gives a target speed for each wheel. The result is limited to the top wheel speed, about 0.24 m/s.
+3. **Smooth.** The target is eased in over about a tenth of a second, so the robot does not jerk.
+4. **Convert to PWM.** The wheel speed is mapped to a PWM duty between a minimum that overcomes friction and the maximum of 255. Spinning in place gets a short extra kick to get started.
+5. **Correct (optional).** If PID gains are set, the speed measured by the encoder is compared with the target and the duty is adjusted. With the default gains of zero this step does nothing, so the robot runs **open-loop** and its real speed is approximate.
+6. **Safety stop.** If the last command is older than 500 ms, the motors are stopped.
+
+### Tuning the PID controller
+
+Send gains while the robot is running:
+
+```bash
+ros2 topic pub --once /pid_gains std_msgs/msg/Float32MultiArray "{data: [200.0, 100.0, 0.0]}"
+```
+
+`200, 100, 0` is the suggested starting point. The gains are forgotten when the ESP32 restarts. To keep them, write them into `include/motor_config.h` and flash again. The main repository has a [tuning exercise](https://github.com/LevinTamir/MARPY/blob/main/docs/learn.md#exercise-8-tune-the-wheel-speed-controller-real-robot).
+
+## Where to change things
+
+| To change | Edit |
+|-----------|------|
+| WiFi name, password, PC address | `include/wifi_config.h` |
+| Which ESP32 pin goes to which wire | `include/pins.h` |
+| Default PID gains | `include/motor_config.h` |
+| Speed scaling, top speed, wheel size, encoder pulses per turn, safety timeout | The constants at the top of `src/motors.cpp` |
+| How often `/joint_states` and `/imu` are published | The constants at the top of `src/main.cpp` |
+| USB port and upload speed | `platformio.ini` |
+
+The pin numbers in `include/pins.h` match the [Wiring Guide](https://github.com/LevinTamir/MARPY/blob/main/docs/wiring.md).
 
 ## Code layout
 
 | File | Description |
 |------|-------------|
-| `include/pins.h`           | GPIO config |
-| `include/motor_config.h`   | PID gain defaults |
-| `include/pid.h` / `src/pid.cpp`           | generic PID controller |
-| `include/motors.h` / `src/motors.cpp`     | PWM, encoders, kinematics |
-| `include/imu.h` / `src/imu.cpp`           | MPU6050 driver |
-| `include/microros.h` / `src/microros.cpp` | Wi-Fi, pubs/subs, callbacks |
-| `src/main.cpp`             | `setup()` + `loop()` orchestration |
-
-## Configure Wi-Fi
-
-```bash
-cp include/wifi_config.h.example include/wifi_config.h
-```
-
-Edit `include/wifi_config.h` with your SSID, password, and PC IP. The file is gitignored.
-
-The full guide (with shell snippets to find your SSID and IP) is in the workspace repo: [docs/firmware-setup.md](https://github.com/LevinTamir/MARPY/blob/main/docs/firmware-setup.md).
-
-## Build and flash
-
-```bash
-pio run               # build
-pio run -t upload     # build + flash
-pio device monitor    # serial console
-```
-
-Or in VS Code with the PlatformIO extension: open this folder and use the Build / Upload / Monitor buttons in the PlatformIO toolbar.
+| `src/main.cpp` | `setup()` and `loop()`. Starts the modules below and publishes on a timer. |
+| `include/microros.h`, `src/microros.cpp` | WiFi, the connection to the agent, publishers, subscribers and their callbacks |
+| `include/motors.h`, `src/motors.cpp` | Motor PWM, encoder counting, differential-drive math |
+| `include/pid.h`, `src/pid.cpp` | A generic PID controller, used once per wheel |
+| `include/imu.h`, `src/imu.cpp` | MPU6050 driver |
+| `include/pins.h` | Pin assignments |
+| `include/motor_config.h` | Default PID gains |
+| `platformio.ini` | Board, upload port and micro-ROS settings |
 
 ## Troubleshooting
 
-| Problem | Solution |
-|---------|----------|
-| Upload fails | Hold the **BOOT** button while uploading |
-| WiFi won't connect | Check SSID/password, ensure 2.4 GHz (ESP32 does not support 5 GHz) |
-| Agent not found | Verify PC IP, check firewall (`sudo ufw allow 8888/udp`) |
-| Motors do not spin | Re-check the wiring guide. Usually a swapped IN1/IN2, missing common ground, or ENA/ENB jumpers still in place |
+| Problem | What to do |
+|---------|------------|
+| `Permission denied` on `/dev/ttyUSB0` | Run `sudo usermod -aG dialout $USER`, then log out and back in. |
+| `/dev/ttyUSB0` does not exist | Try another USB cable, since some only carry power. If the board appears under another name (`ls /dev/ttyUSB*`), change `upload_port` and `monitor_port` in `platformio.ini`. |
+| Upload stays on `Connecting....` | Hold the **BOOT** button on the ESP32 until the upload starts. |
+| Nothing is printed, then `[WiFi] connect failed` after 30 seconds | Check the WiFi name and password. The network must be 2.4 GHz, because the ESP32 cannot use 5 GHz. |
+| Stays on `waiting for agent...` | Check that the agent is running, that `AGENT_IP` is your PC's current address (`hostname -I`), and that no firewall blocks the port (`sudo ufw allow 8888/udp`). |
+| `[IMU] MPU6050 init FAILED` | Check the IMU wiring. The robot still drives, but `/imu` is not published. |
+| Motors do not turn | Check the wiring. The usual causes are the ENA/ENB jumpers still being on the L298N, a missing common ground, or swapped IN1/IN2 wires. |
+
+The main repository has a longer [troubleshooting guide](https://github.com/LevinTamir/MARPY/blob/main/docs/troubleshooting.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

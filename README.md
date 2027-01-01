@@ -1,6 +1,17 @@
 # MARPY Base Firmware
 
-ESP32 (esp32dev) drive-controller firmware for the [MARPY](https://github.com/LevinTamir/MARPY) project. Subscribes to `/cmd_vel` and publishes `/joint_states` and `/imu` over Wi-Fi via micro-ROS.
+ESP32 (esp32dev) drive-controller firmware for the [MARPY](https://github.com/LevinTamir/MARPY) project. Subscribes to `/cmd_vel` and publishes `/joint_states` and `/imu`, either through the MARPY USB dongle (no WiFi setup) or over Wi-Fi via micro-ROS. This repo also contains the firmware for the dongle itself.
+
+## Which build do I need?
+
+| Command | What it builds | You also need |
+|---------|----------------|---------------|
+| `pio run -e robot_dongle -t upload` | Robot, talks to the USB dongle over ESP-NOW | A flashed dongle. No WiFi config. |
+| `pio run -e dongle_c3 -t upload`    | The USB dongle (ESP32-C3 SuperMini) | |
+| `pio run -e dongle_esp32 -t upload` | The USB dongle (spare ESP32 dev board) | |
+| `pio run -e esp32dev -t upload`     | Robot, micro-ROS over Wi-Fi (the default) | `wifi_config.h` and the micro-ROS agent on the PC |
+
+The dongle setup is described step by step in [docs/dongle.md](https://github.com/LevinTamir/MARPY/blob/main/docs/dongle.md) in the workspace repo.
 
 The vision firmware (ESP32-CAM, MJPEG over HTTP) lives in a separate repo: [LevinTamir/marpy_cam_firmware](https://github.com/LevinTamir/marpy_cam_firmware).
 
@@ -24,10 +35,14 @@ Node name is `marpy`.
 | `include/pid.h` / `src/pid.cpp`           | generic PID controller |
 | `include/motors.h` / `src/motors.cpp`     | PWM, encoders, kinematics |
 | `include/imu.h` / `src/imu.cpp`           | MPU6050 driver |
-| `include/microros.h` / `src/microros.cpp` | Wi-Fi, pubs/subs, callbacks |
+| `include/comms.h`          | link to the PC, used by `main.cpp`; one of the two files below implements it |
+| `src/comms_espnow.cpp`     | ESP-NOW link to the USB dongle (`robot_dongle` build) |
+| `src/comms_microros.cpp`   | Wi-Fi + micro-ROS pubs/subs (`esp32dev` build) |
+| `lib/marpy_link/`          | the dongle radio protocol, shared by robot and dongle |
+| `dongle/main.cpp`          | USB dongle firmware |
 | `src/main.cpp`             | `setup()` + `loop()` orchestration |
 
-## Configure Wi-Fi
+## Configure Wi-Fi (micro-ROS build only)
 
 ```bash
 cp include/wifi_config.h.example include/wifi_config.h

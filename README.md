@@ -21,11 +21,12 @@ Node name is `marpy`.
 |------|-------------|
 | `include/pins.h`           | GPIO config |
 | `include/motor_config.h`   | PID gain defaults |
-| `include/pid.h` / `src/pid.cpp`           | generic PID controller |
+| `lib/pid/pid.h` / `lib/pid/pid.cpp`       | generic PID controller (no hardware dependencies, unit tested) |
 | `include/motors.h` / `src/motors.cpp`     | PWM, encoders, kinematics |
 | `include/imu.h` / `src/imu.cpp`           | MPU6050 driver |
 | `include/microros.h` / `src/microros.cpp` | Wi-Fi, pubs/subs, callbacks |
 | `src/main.cpp`             | `setup()` + `loop()` orchestration |
+| `test/test_pid/`           | PID unit tests, run on your PC |
 
 ## Configure Wi-Fi
 
@@ -46,6 +47,14 @@ pio device monitor    # serial console
 ```
 
 Or in VS Code with the PlatformIO extension: open this folder and use the Build / Upload / Monitor buttons in the PlatformIO toolbar.
+
+## Run the unit tests
+
+The PID controller has unit tests that run on your PC, no ESP32 needed:
+
+```bash
+pio test -e native
+```
 
 ## Troubleshooting
 

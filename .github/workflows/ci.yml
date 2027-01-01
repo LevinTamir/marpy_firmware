@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-tests:
+    name: Unit tests (native)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install platformio
+      - run: pio test -e native
+
+  build:
+    name: Build firmware (esp32dev)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio/platforms
+            ~/.platformio/packages
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+      # The micro-ROS build script expects PlatformIO in its standard
+      # location (~/.platformio/penv), as created by the official installer
+      # and the VS Code extension, so install it there instead of globally.
+      - name: Install PlatformIO
+        run: |
+          python -m venv ~/.platformio/penv
+          ~/.platformio/penv/bin/pip install platformio
+          echo "$HOME/.platformio/penv/bin" >> "$GITHUB_PATH"
+      # wifi_config.h is git-ignored (it holds credentials); the example
+      # file is enough to compile.
+      - run: cp include/wifi_config.h.example include/wifi_config.h
+      - run: pio run -e esp32dev

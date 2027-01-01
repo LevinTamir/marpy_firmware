@@ -1,13 +1,4 @@
 {
-    "ROS2.distro": "jazzy",
-    "python.autoComplete.extraPaths": [
-        "${env:MARPY_WS}/install/marpy_localization/lib/python3.12/site-packages",
-        "/opt/ros/jazzy/lib/python3.12/site-packages"
-    ],
-    "python.analysis.extraPaths": [
-        "${env:MARPY_WS}/install/marpy_localization/lib/python3.12/site-packages",
-        "/opt/ros/jazzy/lib/python3.12/site-packages"
-    ],
     "platformio-ide.activateProjectOnTextEditorChange": true,
     "platformio-ide.projectsDir": "${workspaceFolder}"
 }

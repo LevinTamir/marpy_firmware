@@ -7,7 +7,8 @@ ESP32 (esp32dev) drive-controller firmware for the [MARPY](https://github.com/Le
 | Command | What it builds | You also need |
 |---------|----------------|---------------|
 | `pio run -e robot_dongle -t upload` | Robot, talks to the USB dongle over ESP-NOW | A flashed dongle. No WiFi config. |
-| `pio run -e dongle_c3 -t upload`    | The USB dongle (ESP32-C3 SuperMini) | |
+| `pio run -e dongle_xiao_s3 -t upload` | The USB dongle (Seeed XIAO ESP32-S3, recommended) | |
+| `pio run -e dongle_c3 -t upload`    | The USB dongle (ESP32-C3 SuperMini, shorter range) | |
 | `pio run -e dongle_esp32 -t upload` | The USB dongle (spare ESP32 dev board) | |
 | `pio run -e esp32dev -t upload`     | Robot, micro-ROS over Wi-Fi (the default) | `wifi_config.h` and the micro-ROS agent on the PC |
 

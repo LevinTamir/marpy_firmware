@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        env: [robot_dongle, dongle_c3, dongle_esp32]
+        env: [robot_dongle, dongle_xiao_s3, dongle_c3, dongle_esp32]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

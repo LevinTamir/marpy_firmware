@@ -10,7 +10,8 @@
 // address, and every frame from the PC is sent to the address the PC names.
 // The protocol lives in lib/marpy_link/marpy_link.h.
 //
-// Build + flash:   pio run -e dongle_c3 -t upload      (ESP32-C3 SuperMini)
+// Build + flash:   pio run -e dongle_xiao_s3 -t upload  (Seeed XIAO ESP32-S3)
+//                  pio run -e dongle_c3 -t upload       (ESP32-C3 SuperMini)
 //                  pio run -e dongle_esp32 -t upload   (spare ESP32 dev board)
 #include <Arduino.h>
 

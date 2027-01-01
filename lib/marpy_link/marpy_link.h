@@ -76,13 +76,77 @@ enum {
   MARPY_MSG_IMU         = 0x11,  // marpy_imu_t
   MARPY_MSG_STATUS      = 0x12,  // marpy_status_t, sent once per second
 
-  // 0x30..0x3F are reserved for a future fragmented camera stream.
+  // Camera video, dongle -> PC over USB only (planned, not implemented yet).
+  // The camera sends JPEG frames to the dongle over the dongle's private
+  // WiFi network (TCP port MARPY_VIDEO_TCP_PORT, each frame as a 4-byte
+  // little-endian length followed by the JPEG bytes). The dongle cuts each
+  // frame into serial frames:
+  MARPY_MSG_VIDEO_START = 0x30,  // marpy_video_start_t
+  MARPY_MSG_VIDEO_DATA  = 0x31,  // uint16 frame_id, then up to 244 JPEG bytes
+  MARPY_MSG_VIDEO_END   = 0x32,  // uint16 frame_id
+
+  // One-time pairing (planned, not implemented yet). See "Pairing" below.
+  MARPY_MSG_PAIR_REQUEST = 0x40, // device -> all: marpy_pair_request_t
+  MARPY_MSG_PAIR_ACCEPT  = 0x41, // dongle -> device: marpy_pair_accept_t
+  MARPY_MSG_BEACON       = 0x42, // dongle -> all, 5 Hz: marpy_beacon_t
 
   // PC <-> dongle only (never transmitted over the radio)
   MARPY_MSG_LOCAL_FIRST = 0x70,
   MARPY_MSG_HELLO       = 0x70,  // PC asks "are you a MARPY dongle?"
   MARPY_MSG_DONGLE_INFO = 0x71,  // marpy_dongle_info_t; addr = dongle's MAC
+  MARPY_MSG_PAIR_START  = 0x72,  // PC -> dongle: uint8 seconds to stay in pairing mode
+  MARPY_MSG_PAIR_EVENT  = 0x73,  // dongle -> PC: addr = paired device, payload = its kind
 };
+
+// ------------------------------ pairing (planned) --------------------------
+// Goal: set up once, then robot, camera and dongle find each other on every
+// power-up, anywhere, with nothing typed in.
+//
+//  1. An unpaired device hops over WiFi channels 1..13 and broadcasts
+//     PAIR_REQUEST on each.
+//  2. The dongle answers only while the PC has put it in pairing mode
+//     (PAIR_START) and only if the request is at least MARPY_PAIR_MIN_RSSI
+//     strong, i.e. the device is held close to the dongle. That keeps a
+//     neighbour's robot from being paired by accident.
+//  3. PAIR_ACCEPT (unicast) carries the dongle's WiFi channel and the name
+//     and password of its private network. The device stores these and the
+//     dongle's MAC in flash.
+//  4. From then on the device only follows its own dongle. If it cannot find
+//     it for MARPY_PAIR_RETRY_MS after boot it starts sending PAIR_REQUEST
+//     again, which is how a board is moved to another kit.
+#define MARPY_DEVICE_ROBOT   1
+#define MARPY_DEVICE_CAMERA  2
+
+#define MARPY_PAIR_MIN_RSSI  (-50)    // dBm; raise the range by lowering this
+#define MARPY_PAIR_RETRY_MS  10000
+#define MARPY_VIDEO_TCP_PORT 5005     // on the dongle, at 192.168.4.1
+#define MARPY_SSID_MAX       32
+#define MARPY_PASSWORD_MAX   63
+
+typedef struct __attribute__((packed)) {
+  uint8_t device_kind;       // MARPY_DEVICE_*
+  uint8_t fw_major, fw_minor;
+} marpy_pair_request_t;
+
+// Variable length: channel, ssid_len, ssid bytes, password_len, password bytes
+// (no terminating zeros). Use the helpers below.
+typedef struct {
+  uint8_t channel;
+  char    ssid[MARPY_SSID_MAX + 1];          // zero-terminated after unpack
+  char    password[MARPY_PASSWORD_MAX + 1];  // zero-terminated after unpack
+} marpy_pair_accept_t;
+
+#define MARPY_BEACON_FLAG_PAIRING 0x01   // dongle is in pairing mode
+
+typedef struct __attribute__((packed)) {
+  uint8_t flags;             // MARPY_BEACON_FLAG_*
+  uint8_t channel;
+} marpy_beacon_t;
+
+typedef struct __attribute__((packed)) {
+  uint16_t frame_id;         // counts up, wraps
+  uint32_t length;           // JPEG size in bytes
+} marpy_video_start_t;
 
 // ------------------------------ payloads -----------------------------------
 // All fields little-endian (ESP32 and x86/ARM PCs are little-endian, so the
@@ -129,6 +193,36 @@ typedef struct __attribute__((packed)) {
 static const uint8_t MARPY_BROADCAST_ADDR[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 // ------------------------------ helpers ------------------------------------
+
+// Serialise a PAIR_ACCEPT payload into `out` (needs 3 + MARPY_SSID_MAX +
+// MARPY_PASSWORD_MAX bytes). Returns its length, or 0 if a string is too long.
+static inline size_t marpy_pair_accept_pack(uint8_t *out, uint8_t channel,
+                                            const char *ssid, const char *password) {
+  size_t ssid_len = strlen(ssid), pass_len = strlen(password);
+  if (ssid_len > MARPY_SSID_MAX || pass_len > MARPY_PASSWORD_MAX) return 0;
+  size_t n = 0;
+  out[n++] = channel;
+  out[n++] = (uint8_t)ssid_len;
+  memcpy(out + n, ssid, ssid_len);     n += ssid_len;
+  out[n++] = (uint8_t)pass_len;
+  memcpy(out + n, password, pass_len); n += pass_len;
+  return n;
+}
+
+// Parse a PAIR_ACCEPT payload. Returns false if it is malformed.
+static inline bool marpy_pair_accept_unpack(const uint8_t *in, size_t len,
+                                            marpy_pair_accept_t *out) {
+  if (len < 3) return false;
+  size_t n = 0;
+  out->channel = in[n++];
+  size_t ssid_len = in[n++];
+  if (ssid_len > MARPY_SSID_MAX || n + ssid_len + 1 > len) return false;
+  memcpy(out->ssid, in + n, ssid_len); out->ssid[ssid_len] = 0; n += ssid_len;
+  size_t pass_len = in[n++];
+  if (pass_len > MARPY_PASSWORD_MAX || n + pass_len != len) return false;
+  memcpy(out->password, in + n, pass_len); out->password[pass_len] = 0;
+  return true;
+}
 
 // Fill a radio packet. Returns its total length, or 0 if the payload is too big.
 static inline size_t marpy_radio_pack(uint8_t *out, uint8_t type, uint8_t seq,

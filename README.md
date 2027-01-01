@@ -9,19 +9,32 @@ The firmware for the optional camera lives in a separate repository: [marpy_cam_
 
 ## Which build do I need?
 
-The robot can talk to your PC in two ways, and this repository builds the firmware for both, plus the firmware for the USB dongle itself.
+The robot can talk to your PC in two ways, and this repository builds the firmware for both, plus the firmware for the USB dongle itself. [Choose Your Connection](https://github.com/LevinTamir/MARPY/blob/main/docs/connect.md) in the main repository compares the two.
+
+```mermaid
+flowchart TD
+    q{"Which board are<br/>you flashing?"}
+    q -- "Robot ESP32" --> c{"Which connection?"}
+    c -- "WiFi" --> w["esp32dev<br/>(the default)"]
+    c -- "USB dongle" --> rd["robot_dongle"]
+    q -- "Dongle board" --> b{"Which board?"}
+    b -- "Seeed XIAO ESP32-S3" --> d1["dongle_xiao_s3"]
+    b -- "ESP32-S3 USB stick" --> d2["dongle_s3_stick"]
+    b -- "ESP32-C3 SuperMini" --> d3["dongle_c3"]
+    b -- "ESP32 dev board" --> d4["dongle_esp32"]
+```
 
 | Command | What it builds | You also need |
 |---------|----------------|---------------|
 | `pio run -e esp32dev -t upload` | Robot, micro-ROS over WiFi (the default, described in this README) | `wifi_config.h` and the micro-ROS agent on the PC |
 | `pio run -e robot_dongle -t upload` | Robot, talks to the USB dongle by radio (ESP-NOW) | A flashed dongle. No WiFi settings. |
-| `pio run -e dongle_xiao_s3 -t upload` | The USB dongle (Seeed XIAO ESP32-S3, recommended) | |
+| `pio run -e dongle_xiao_s3 -t upload` | The USB dongle (Seeed XIAO ESP32-S3) | |
 | `pio run -e dongle_s3_stick -t upload` | The USB dongle (plug-in ESP32-S3 stick such as Waveshare ESP32-S3-GEEK) | |
 | `pio run -e dongle_c3 -t upload` | The USB dongle (ESP32-C3 SuperMini, shorter range) | |
 | `pio run -e dongle_esp32 -t upload` | The USB dongle (spare ESP32 dev board) | |
 
 > [!NOTE]
-> The dongle builds are new and have not been tried on real hardware yet. The step-by-step guide is [USB Dongle](https://github.com/LevinTamir/MARPY/blob/main/docs/dongle.md) in the main repository. The rest of this README describes the WiFi build.
+> The dongle builds are new and have not been tried on real hardware yet, and the recommended dongle board is not final. The step-by-step guides are [USB Dongle](https://github.com/LevinTamir/MARPY/blob/main/docs/dongle.md) and [Pairing](https://github.com/LevinTamir/MARPY/blob/main/docs/pairing.md) in the main repository. The rest of this README describes the WiFi build.
 
 ## What it does
 
